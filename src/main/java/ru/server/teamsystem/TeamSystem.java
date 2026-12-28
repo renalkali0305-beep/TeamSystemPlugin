@@ -3,7 +3,6 @@ package ru.server.teamsystem;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
-import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -24,6 +23,11 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Projectile;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.inventory.FurnaceExtractEvent;
+import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.inventory.CraftItemEvent;
+import org.bukkit.inventory.meta.OminousBottleMeta;
 import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 
@@ -50,19 +54,24 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
     private final Map<String, Team> teams = new HashMap<>();
     private final Map<UUID, String> playerTeams = new HashMap<>();
     private final Map<UUID, String> pendingInvites = new HashMap<>();
+    private final Map<UUID, Set<String>> firstObtained = new HashMap<>();
 
     @Override public void onEnable() {
+        saveDefaultConfig();
         loadTeams();
+        loadFirstObtained();
         Objects.requireNonNull(getCommand("team")).setExecutor(this);
         Objects.requireNonNull(getCommand("team")).setTabCompleter(this);
         Objects.requireNonNull(getCommand("delete")).setExecutor(this);
+        Objects.requireNonNull(getCommand("quest")).setExecutor(this);
+        Objects.requireNonNull(getCommand("quest")).setTabCompleter(this);
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getScheduler().runTaskTimer(this, () -> { if (pointsChanged) saveTeams(); }, 600L, 600L);
         Bukkit.getOnlinePlayers().forEach(pl -> refreshTab(pl.getUniqueId()));
         getLogger().info("TeamSystem enabled.");
     }
 
-    @Override public void onDisable() { saveTeams(); }
+    @Override public void onDisable() { saveTeams(); saveFirstObtained(); }
 
     private String color(String s) { return ChatColor.translateAlternateColorCodes('&', s); }
     private void msg(CommandSender s, String text) { s.sendMessage(color("&8[&aTeam&8] &f" + text)); }
@@ -73,6 +82,11 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player p)) { sender.sendMessage("This command is for players."); return true; }
         if (command.getName().equalsIgnoreCase("delete")) { deleteTeam(p); return true; }
+        if (command.getName().equalsIgnoreCase("quest")) {
+            if (args.length > 0 && args[0].equalsIgnoreCase("reward")) showRewards(p);
+            else msg(p, "&e/quest reward &7— открыть награды команды");
+            return true;
+        }
         if (args.length == 0) { help(p); return true; }
         switch (args[0].toLowerCase(Locale.ROOT)) {
             case "create" -> create(p, args);
@@ -91,6 +105,7 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
             case "list" -> showList(p, 0);
             case "top" -> showTop(p);
             case "pvp" -> togglePvp(p);
+            case "reward" -> showRewards(p);
             default -> help(p);
         }
         return true;
@@ -108,6 +123,8 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         msg(p, "&e/team list &7— все команды");
         msg(p, "&e/team top &7— топ команд");
         msg(p, "&e/team pvp &7— пвп между тимейтами");
+        msg(p, "&e/team reward &7— награды за очки команды");
+        msg(p, "&e/quest reward &7— забрать личную награду");
     }
 
     private void create(Player p, String[] a) {
@@ -155,7 +172,7 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         if (a.length < 2) { msg(p, "&cИспользование: /team kick <игрок>"); return; }
         UUID targetId = t.members.entrySet().stream().filter(e -> e.getValue().equalsIgnoreCase(a[1])).map(Map.Entry::getKey).findFirst().orElse(null);
         if (targetId == null || targetId.equals(t.owner)) { msg(p, "&cИгрок не найден или это владелец."); return; }
-        String targetName = t.members.remove(targetId); playerTeams.remove(targetId); saveTeams(); refreshTab(targetId);
+        String targetName = t.members.remove(targetId); t.contribution.remove(targetId); playerTeams.remove(targetId); saveTeams(); refreshTab(targetId);
         Player target = Bukkit.getPlayer(targetId); if (target != null) msg(target, "&cТебя исключили из тимы &f" + t.name);
         broadcast(t, "&eИгрок &f" + targetName + " &eисключён из тимы.");
     }
@@ -164,7 +181,7 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         Team t = teamOf(p.getUniqueId());
         if (t == null) { msg(p, "&cТы не состоишь в тиме."); return; }
         if (isOwner(t, p.getUniqueId())) { msg(p, "&cСоздатель не может покинуть тиму. Используй /team delete."); return; }
-        t.members.remove(p.getUniqueId()); playerTeams.remove(p.getUniqueId()); saveTeams(); refreshTab(p.getUniqueId());
+        t.members.remove(p.getUniqueId()); t.contribution.remove(p.getUniqueId()); playerTeams.remove(p.getUniqueId()); saveTeams(); refreshTab(p.getUniqueId());
         broadcast(t, "&eИгрок &f" + p.getName() + " &eпокинул тиму."); msg(p, "&aТы покинул тиму.");
     }
 
@@ -198,32 +215,48 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
     private void showInfo(Player p) {
         Team t = teamOf(p.getUniqueId());
         if (t == null) { msg(p, "&cТы не состоишь в тиме."); return; }
-        Inventory inv = Bukkit.createInventory(new Menu(), 27, color("&8Тима: &a" + t.name));
-        ItemStack pane = new ItemStack(Material.GRAY_STAINED_GLASS_PANE);
-        ItemMeta pm = pane.getItemMeta(); pm.setDisplayName(" "); pane.setItemMeta(pm);
-        for (int i=0;i<27;i++) inv.setItem(i, pane);
-        ItemStack info = new ItemStack(Material.BOOK);
-        ItemMeta im = info.getItemMeta(); im.setDisplayName(color("&a" + t.name));
-        im.setLore(List.of(color("&7Участников: &f" + t.members.size() + "&7/&f" + MAX_MEMBERS),
-                color("&7Создатель: &f" + t.ownerName), color("&7Состав команды")));
-        info.setItemMeta(im); inv.setItem(4, info);
-        int[] slots = {10,11,12,13,14};
-        int i=0;
-        for (Map.Entry<UUID,String> member : t.members.entrySet()) {
-            ItemStack head = new ItemStack(Material.PLAYER_HEAD);
-            SkullMeta sm = (SkullMeta) head.getItemMeta();
-            OfflinePlayer op = Bukkit.getOfflinePlayer(member.getKey());
-            sm.setOwningPlayer(op); sm.setDisplayName(color((member.getKey().equals(t.owner) ? "&6★ &f" : "&b") + member.getValue()));
-            sm.setLore(List.of(color(member.getKey().equals(t.owner) ? "&6Создатель тимы" : "&7Участник")));
-            head.setItemMeta(sm); inv.setItem(slots[i++], head);
+        Inventory inv = Bukkit.createInventory(new Menu(), 27, color("&8✦ Клан " + t.name + " ✦"));
+        frame(inv);
+        int place = ranking().indexOf(t) + 1;
+        inv.setItem(4, glow(icon(Material.NETHER_STAR, "&6&l✦ " + t.name + " ✦", LINE,
+                "&7♛ Создатель: &f" + t.ownerName,
+                "&7☻ Участники: &f" + t.members.size() + "&8/&f" + MAX_MEMBERS,
+                "&7★ Очки клана: &e&l" + t.points,
+                "&7▲ Место в топе: &b#" + place,
+                "&7⚔ Пвп в команде: " + (t.pvp ? "&cвключено" : "&aвыключено"),
+                LINE, "&8Состав команды")));
+        int slot = 11;
+        for (Map.Entry<UUID, String> member : t.members.entrySet()) {
+            boolean owner = member.getKey().equals(t.owner);
+            int given = t.contribution.getOrDefault(member.getKey(), 0);
+            int share = t.points > 0 ? given * 100 / t.points : 0;
+            ItemStack head = icon(Material.PLAYER_HEAD,
+                    (owner ? "&6&l♛ " : "&b&l⚔ ") + member.getValue(), LINE,
+                    owner ? "&7Роль: &6Создатель" : "&7Роль: &bУчастник",
+                    "&7Принёс очков: &e&l" + given,
+                    "&7Вклад в клан: &f" + share + "%",
+                    Bukkit.getPlayer(member.getKey()) != null ? "&a● В сети" : "&c● Не в сети", LINE);
+            SkullMeta meta = (SkullMeta) head.getItemMeta();
+            meta.setOwningPlayer(Bukkit.getOfflinePlayer(member.getKey()));
+            head.setItemMeta(meta);
+            inv.setItem(slot++, head);
         }
         p.openInventory(inv);
     }
 
     @EventHandler public void onInventoryClick(InventoryClickEvent e) {
         if (!(e.getView().getTopInventory().getHolder() instanceof Menu menu)) return;
+        if (e.getClickedInventory() == null || e.getRawSlot() >= e.getView().getTopInventory().getSize()) {
+            e.setCancelled(true); return;
+        }
         e.setCancelled(true);
-        if (menu.page < 0 || !(e.getWhoClicked() instanceof Player p)) return;
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        if (menu.type.equals("rewards")) {
+            int rewardIndex = REWARD_SLOTS.indexOf(e.getRawSlot());
+            if (rewardIndex >= 0) claimReward(p, rewardIndex);
+            return;
+        }
+        if (!menu.type.equals("list") || menu.page < 0) return;
         ItemStack clicked = e.getCurrentItem();
         if (clicked == null || clicked.getType() != Material.ARROW) return;
         int page = e.getRawSlot() == 45 ? menu.page - 1 : menu.page + 1;
@@ -233,9 +266,12 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         if (e.getView().getTopInventory().getHolder() instanceof Menu) e.setCancelled(true);
     }
     private static final class Menu implements org.bukkit.inventory.InventoryHolder {
-        final int page; // номер страницы списка, -1 для остальных меню
-        Menu() { this(-1); }
-        Menu(int page) { this.page = page; }
+        final int page;
+        final String type;
+        Menu() { this("other", -1); }
+        Menu(int page) { this("list", page); }
+        Menu(String type) { this(type, -1); }
+        Menu(String type, int page) { this.type = type; this.page = page; }
         @Override public Inventory getInventory() { return null; }
     }
     @EventHandler public void onQuit(PlayerQuitEvent e) { pendingInvites.remove(e.getPlayer().getUniqueId()); }
@@ -244,7 +280,7 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         Player pl = Bukkit.getPlayer(id);
         if (pl == null) return;
         Team t = teamOf(id);
-        pl.setPlayerListName(t == null ? null : pl.getName() + color(" &7[&a" + t.name + "&7]"));
+        pl.setPlayerListName(t == null ? null : pl.getName() + color(" &7" + t.name));
     }
 
     @EventHandler public void onJoin(PlayerJoinEvent e) { refreshTab(e.getPlayer().getUniqueId()); }
@@ -272,6 +308,7 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         Team t = teamOf(p.getUniqueId());
         if (t == null || points <= 0) return;
         t.points += points;
+        t.contribution.merge(p.getUniqueId(), points, Integer::sum);
         pointsChanged = true;
     }
 
@@ -297,13 +334,185 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
         addPoints(e.getPlayer(), ADVANCEMENT_POINTS);
     }
 
+    @EventHandler(ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent e) {
+        addConfiguredPoints(e.getPlayer(), "points.break", e.getBlock().getType().name());
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = org.bukkit.event.EventPriority.MONITOR)
+    public void onContainerTake(InventoryClickEvent e) {
+        if (!(e.getWhoClicked() instanceof Player player)) return;
+        if (e.getClickedInventory() == null || e.getClickedInventory() == player.getInventory()) return;
+        ItemStack taken = e.getCurrentItem();
+        if (taken != null && !taken.getType().isAir()) checkFirstItem(player, taken.getType());
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onPickup(EntityPickupItemEvent e) {
+        if (e.getEntity() instanceof Player player) checkFirstItem(player, e.getItem().getItemStack().getType());
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onCraft(CraftItemEvent e) {
+        if (e.getWhoClicked() instanceof Player player) checkFirstItem(player, e.getCurrentItem().getType());
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onFurnaceExtract(FurnaceExtractEvent e) {
+        Player player = e.getPlayer();
+        addConfiguredPoints(player, "points.smelt", e.getItemType().name(), e.getItemAmount());
+        checkFirstItem(player, e.getItemType());
+    }
+
+    private void addConfiguredPoints(Player player, String path, String materialName) {
+        addConfiguredPoints(player, path, materialName, 1);
+    }
+
+    private void addConfiguredPoints(Player player, String path, String materialName, int amount) {
+        int points = getConfig().getInt(path + "." + materialName, 0);
+        if (points > 0 && amount > 0) addPoints(player, points * amount);
+    }
+
+    private void checkFirstItem(Player player, Material material) {
+        Team team = teamOf(player.getUniqueId());
+        if (team == null) return;
+        int points = getConfig().getInt("points.first-items." + material.name(), 0);
+        if (points <= 0) return;
+        Set<String> seen = firstObtained.computeIfAbsent(player.getUniqueId(), id -> new HashSet<>());
+        if (seen.add(material.name())) {
+            addPoints(player, points);
+            saveFirstObtained();
+            saveTeams();
+            msg(player, "&aПервое получение &f" + material.name() + " &a: +" + points + " очков команде!");
+        }
+    }
+
+    private static final List<Integer> REWARD_SLOTS = List.of(10, 12, 14, 28, 30, 32);
+    private record Reward(int points, String title, Material icon, Map<Material, Integer> items) {}
+    private static final List<Reward> REWARDS = List.of(
+            reward(250, "Награда за 250 очков", Material.IRON_INGOT,
+                    Material.IRON_INGOT, 12, Material.GOLD_INGOT, 4),
+            reward(425, "Награда за 425 очков", Material.DIAMOND,
+                    Material.DIAMOND, 1, Material.COBWEB, 4, Material.GOLD_INGOT, 8),
+            reward(555, "Награда за 555 очков", Material.DIAMOND,
+                    Material.DIAMOND, 2, Material.WIND_CHARGE, 10, Material.OBSIDIAN, 6),
+            reward(700, "Награда за 700 очков", Material.DIAMOND,
+                    Material.DIAMOND, 5, Material.WIND_CHARGE, 16, Material.ANCIENT_DEBRIS, 1, Material.GOLD_INGOT, 6),
+            reward(888, "Награда за 888 очков", Material.DIAMOND,
+                    Material.DIAMOND, 12, Material.WIND_CHARGE, 20, Material.NETHERITE_INGOT, 1,
+                    Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1, Material.OBSIDIAN, 12),
+            reward(1000, "Награда за 1000 очков", Material.DIAMOND,
+                    Material.DIAMOND, 20, Material.EXPERIENCE_BOTTLE, 16, Material.WIND_CHARGE, 32,
+                    Material.NETHERITE_INGOT, 2, Material.NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1,
+                    Material.OMINOUS_BOTTLE, 1)
+    );
+
+    private static Reward reward(int points, String title, Material icon, Object... pairs) {
+        Map<Material, Integer> items = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) items.put((Material) pairs[i], (Integer) pairs[i + 1]);
+        return new Reward(points, title, icon, items);
+    }
+
+    private void showRewards(Player player) {
+        Team team = teamOf(player.getUniqueId());
+        if (team == null) { msg(player, "&cСначала вступи в тиму."); return; }
+        Inventory inv = Bukkit.createInventory(new Menu("rewards"), 54, color("&8✦ Награды команды ✦"));
+        frame(inv);
+        for (int i = 0; i < REWARDS.size(); i++) {
+            Reward reward = REWARDS.get(i);
+            boolean claimed = team.claimedRewards.getOrDefault(player.getUniqueId(), new HashSet<>()).contains(reward.points());
+            boolean unlocked = team.points >= reward.points();
+            Material bucket = claimed ? Material.BUCKET : unlocked ? Material.WATER_BUCKET : Material.BUCKET;
+            List<String> lore = new ArrayList<>();
+            lore.add(LINE);
+            lore.add("&7Порог команды: &e" + reward.points() + " очков");
+            lore.add("&7Сейчас у команды: &e" + team.points());
+            lore.add("&7Награда каждому участнику:");
+            reward.items().forEach((mat, amount) -> lore.add("&f" + amount + "x " + prettyMaterial(mat)));
+            lore.add(LINE);
+            if (claimed) lore.add("&a✓ Уже получено");
+            else if (unlocked) lore.add("&aНажми, чтобы забрать лично");
+            else lore.add("&cНе выполнено. Осталось: &e" + (reward.points() - team.points));
+            ItemStack item = icon(bucket, (claimed ? "&7" : unlocked ? "&a&l" : "&e") + reward.title(), lore.toArray(String[]::new));
+            if (unlocked && !claimed) item = glow(item);
+            inv.setItem(REWARD_SLOTS.get(i), item);
+        }
+        inv.setItem(53, icon(Material.BOOK, "&e&lЗа что получать очки?", LINE,
+                "&7Переплавляй заданные предметы",
+                "&7Ломай заданные блоки",
+                "&7Получай указанные предметы впервые",
+                "&7Также действуют очки за мобов,",
+                "&7игроков и достижения.",
+                LINE, "&8Список предметов настраивается в config.yml"));
+        player.openInventory(inv);
+    }
+
+    private void claimReward(Player player, int index) {
+        Team team = teamOf(player.getUniqueId());
+        if (team == null || index < 0 || index >= REWARDS.size()) return;
+        Reward reward = REWARDS.get(index);
+        Set<Integer> claimed = team.claimedRewards.computeIfAbsent(player.getUniqueId(), id -> new HashSet<>());
+        if (claimed.contains(reward.points())) { msg(player, "&cЭту награду ты уже забрал."); return; }
+        if (team.points < reward.points()) { msg(player, "&cКоманда ещё не набрала " + reward.points() + " очков."); return; }
+        for (Map.Entry<Material, Integer> entry : reward.items().entrySet()) {
+            ItemStack stack = new ItemStack(entry.getKey(), entry.getValue());
+            if (entry.getKey() == Material.OMINOUS_BOTTLE) {
+                ItemMeta meta = stack.getItemMeta();
+                if (meta instanceof OminousBottleMeta ominous) {
+                    ominous.setAmplifier(2); // III уровень
+                    stack.setItemMeta(ominous);
+                }
+            }
+            Map<Integer, ItemStack> leftovers = player.getInventory().addItem(stack);
+            leftovers.values().forEach(left -> player.getWorld().dropItemNaturally(player.getLocation(), left));
+        }
+        claimed.add(reward.points());
+        saveTeams();
+        msg(player, "&aНаграда за &e" + reward.points() + " &aочков получена!");
+        showRewards(player);
+    }
+
+    private String prettyMaterial(Material material) {
+        return switch (material) {
+            case NETHERITE_UPGRADE_SMITHING_TEMPLATE -> "улучшение незерита";
+            case OMINOUS_BOTTLE -> "зловещая бутылочка III уровня";
+            case EXPERIENCE_BOTTLE -> "бутылочка опыта";
+            case WIND_CHARGE -> "заряд ветра";
+            case ANCIENT_DEBRIS -> "незеритовый обломок";
+            case NETHERITE_INGOT -> "незеритовый слиток";
+            case COBWEB -> "паутина";
+            default -> material.name().toLowerCase(Locale.ROOT).replace('_', ' ');
+        };
+    }
+
+    private static final String LINE = "&8&m                         ";
+
     private ItemStack icon(Material material, String name, String... lore) {
         ItemStack item = new ItemStack(material);
         ItemMeta meta = item.getItemMeta();
         meta.setDisplayName(color(name));
         meta.setLore(Arrays.stream(lore).map(this::color).collect(Collectors.toList()));
+        meta.addItemFlags(org.bukkit.inventory.ItemFlag.HIDE_ATTRIBUTES);
         item.setItemMeta(meta);
         return item;
+    }
+
+    private ItemStack glow(ItemStack item) {
+        ItemMeta meta = item.getItemMeta();
+        meta.setEnchantmentGlintOverride(true);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    /** фон меню: тёмное стекло с цветными углами */
+    private void frame(Inventory inv) {
+        ItemStack dark = icon(Material.BLACK_STAINED_GLASS_PANE, " ");
+        ItemStack accent = icon(Material.PURPLE_STAINED_GLASS_PANE, " ");
+        int size = inv.getSize();
+        for (int i = 0; i < size; i++) {
+            boolean corner = i % 9 == 0 || i % 9 == 8 || i == 1 || i == 7 || i == size - 8 || i == size - 2;
+            inv.setItem(i, corner ? accent : dark);
+        }
     }
 
     private List<Team> ranking() {
@@ -314,34 +523,69 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
 
     private void showList(Player p, int page) {
         List<Team> list = ranking();
-        Inventory inv = Bukkit.createInventory(new Menu(page), 54, color("&8Все команды"));
+        Inventory inv = Bukkit.createInventory(new Menu(page), 54, color("&8✦ Все кланы ✦"));
+        ItemStack dark = icon(Material.BLACK_STAINED_GLASS_PANE, " ");
+        for (int i = 45; i < 54; i++) inv.setItem(i, dark);
         for (int i = 0; i < 45 && page * 45 + i < list.size(); i++) {
             Team t = list.get(page * 45 + i);
-            inv.setItem(i, icon(Material.SHIELD, "&a" + t.name, "&7Создатель: &f" + t.ownerName,
-                    "&7Участников: &f" + t.members.size() + "/" + MAX_MEMBERS, "&7Очки: &e" + t.points));
+            inv.setItem(i, icon(Material.SHIELD, "&d&l⚔ " + t.name, LINE,
+                    "&7▲ Место: &b#" + (page * 45 + i + 1),
+                    "&7♛ Создатель: &f" + t.ownerName,
+                    "&7☻ Участники: &f" + t.members.size() + "&8/&f" + MAX_MEMBERS,
+                    "&7★ Очки: &e&l" + t.points, LINE));
         }
-        if (page > 0) inv.setItem(45, icon(Material.ARROW, "&eНазад"));
-        if ((page + 1) * 45 < list.size()) inv.setItem(53, icon(Material.ARROW, "&eДальше"));
+        if (page > 0) inv.setItem(45, icon(Material.ARROW, "&e&l« Назад"));
+        if ((page + 1) * 45 < list.size()) inv.setItem(53, icon(Material.ARROW, "&e&lДальше »"));
         p.openInventory(inv);
     }
 
     private void showTop(Player p) {
         List<Team> list = ranking();
-        Inventory inv = Bukkit.createInventory(new Menu(), 27, color("&8Топ команд"));
+        Inventory inv = Bukkit.createInventory(new Menu(), 27, color("&8✦ Топ кланов ✦"));
+        frame(inv);
         int[] slots = {13, 12, 14};
         Material[] blocks = {Material.GOLD_BLOCK, Material.IRON_BLOCK, Material.COPPER_BLOCK};
+        String[] titles = {"&6&l♛ I МЕСТО", "&f&l✦ II МЕСТО", "&c&l✧ III МЕСТО"};
         for (int i = 0; i < 3; i++) {
+            ItemStack item;
             if (i < list.size()) {
-                inv.setItem(slots[i], icon(blocks[i], "&6" + (i + 1) + " место: &a" + list.get(i).name, "&7Очки: &e" + list.get(i).points));
+                Team t = list.get(i);
+                item = icon(blocks[i], titles[i], LINE,
+                        "&7Клан: &d&l" + t.name,
+                        "&7♛ Создатель: &f" + t.ownerName,
+                        "&7☻ Участники: &f" + t.members.size() + "&8/&f" + MAX_MEMBERS,
+                        "&7★ Очки: &e&l" + t.points, LINE);
             } else {
-                inv.setItem(slots[i], icon(blocks[i], "&6" + (i + 1) + " место", "&7Пока свободно"));
+                item = icon(blocks[i], titles[i], LINE, "&8Место пока свободно", LINE);
             }
+            inv.setItem(slots[i], i == 0 ? glow(item) : item);
         }
         Team own = teamOf(p.getUniqueId());
-        inv.setItem(18, own == null ? icon(Material.BARRIER, "&cУ тебя нет команды")
-                : icon(Material.SHIELD, "&aТвоя команда: &f" + own.name,
-                "&7Место: &f" + (list.indexOf(own) + 1), "&7Очки: &e" + own.points));
+        inv.setItem(18, own == null
+                ? icon(Material.BARRIER, "&c&lУ тебя нет клана", LINE, "&7Создай свой:", "&e/team create <название>", LINE)
+                : glow(icon(Material.SHIELD, "&a&l⚑ Твой клан: &f" + own.name, LINE,
+                "&7▲ Место: &b#" + (list.indexOf(own) + 1),
+                "&7★ Очки клана: &e&l" + own.points,
+                "&7⚔ Твой вклад: &e" + own.contribution.getOrDefault(p.getUniqueId(), 0), LINE)));
         p.openInventory(inv);
+    }
+
+    private void loadFirstObtained() {
+        var section = getConfig().getConfigurationSection("first-obtained");
+        if (section == null) return;
+        for (String idText : section.getKeys(false)) {
+            try {
+                UUID id = UUID.fromString(idText);
+                firstObtained.put(id, new HashSet<>(getConfig().getStringList("first-obtained." + idText)));
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void saveFirstObtained() {
+        getConfig().set("first-obtained", null);
+        firstObtained.forEach((id, materials) ->
+                getConfig().set("first-obtained." + id, new ArrayList<>(materials)));
+        saveConfig();
     }
 
     private void loadTeams() {
@@ -355,10 +599,17 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
             Team t = new Team(name, owner, ownerName);
             t.points = getConfig().getInt("teams."+k+".points", 0);
             t.pvp = getConfig().getBoolean("teams."+k+".pvp", false);
+            for (String raw : getConfig().getStringList("teams."+k+".claimed-rewards")) {
+                String[] parts = raw.split(":", 2);
+                if (parts.length != 2) continue;
+                try { UUID id = UUID.fromString(parts[0]); int threshold = Integer.parseInt(parts[1]);
+                    t.claimedRewards.computeIfAbsent(id, ignored -> new HashSet<>()).add(threshold);
+                } catch (Exception ignored) {}
+            }
             for (String entry : getConfig().getStringList("teams."+k+".members")) {
                 String[] parts = entry.split("\\|", 2);
                 if (parts.length != 2) continue;
-                try { UUID id = UUID.fromString(parts[0]); t.members.put(id, parts[1]); playerTeams.put(id, k); } catch (Exception ignored) {}
+                try { UUID id = UUID.fromString(parts[0]); t.members.put(id, parts[1]); playerTeams.put(id, k); t.contribution.put(id, getConfig().getInt("teams."+k+".contribution."+id, 0)); } catch (Exception ignored) {}
             }
             if (!t.members.containsKey(owner)) t.members.put(owner, ownerName);
             teams.put(k, t);
@@ -372,6 +623,10 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
             getConfig().set("teams."+k+".name", t.name);
             getConfig().set("teams."+k+".points", t.points);
             getConfig().set("teams."+k+".pvp", t.pvp);
+            List<String> claimed = new ArrayList<>();
+            t.claimedRewards.forEach((id, thresholds) -> thresholds.forEach(threshold -> claimed.add(id + ":" + threshold)));
+            getConfig().set("teams."+k+".claimed-rewards", claimed);
+            t.contribution.forEach((id, value) -> getConfig().set("teams."+k+".contribution."+id, value));
             getConfig().set("teams."+k+".owner", t.owner.toString());
             getConfig().set("teams."+k+".owner-name", t.ownerName);
             getConfig().set("teams."+k+".members", t.members.entrySet().stream().map(e -> e.getKey()+"|"+e.getValue()).collect(Collectors.toList()));
@@ -382,7 +637,7 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
 
     @Override public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (command.getName().equalsIgnoreCase("delete")) return List.of();
-        if (args.length == 1) return Arrays.asList("create","invite","accept","kick","leave","delete","chat","info","list","top","pvp").stream()
+        if (args.length == 1) return Arrays.asList("create","invite","accept","kick","leave","delete","chat","info","list","top","pvp","reward").stream()
                 .filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).collect(Collectors.toList());
         if (args.length == 2 && args[0].equalsIgnoreCase("kick") && sender instanceof Player p) {
             Team t = teamOf(p.getUniqueId());
@@ -397,6 +652,8 @@ public final class TeamSystem extends JavaPlugin implements CommandExecutor, Tab
     private static final class Team {
         final String name; final UUID owner; final String ownerName;
         int points; boolean pvp;
+        final Map<UUID, Integer> contribution = new HashMap<>();
+        final Map<UUID, Set<Integer>> claimedRewards = new HashMap<>();
         final LinkedHashMap<UUID,String> members = new LinkedHashMap<>();
         Team(String name, UUID owner, String ownerName) {
             this.name=name; this.owner=owner; this.ownerName=ownerName; members.put(owner, ownerName);
